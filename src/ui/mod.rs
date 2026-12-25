@@ -781,6 +781,66 @@ impl App {
         }
     }
 
+    /// The part of the Restore menu about other devices: sending this session's tabs, and
+    /// opening the ones received.
+    fn sent_tabs_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        session: &Session,
+        after_restore: bool,
+        mine: &[&crate::sync::SentTabs],
+        received: &[&crate::sync::SentTabs],
+    ) {
+        if after_restore {
+            ui.separator();
+        }
+        if ui
+            .button("📤  Send to my other devices")
+            .on_hover_text(
+                "Sends the tabs open now in this session, and those Restore would bring back. The other devices list them in \
+                 this menu and open them when you choose to. Replaces what this device sent before for this session.",
+            )
+            .clicked()
+        {
+            self.send(Command::SendRestoreTabs { session: session.id });
+            ui.close();
+        }
+        for x in mine {
+            let ago = crate::model::time_ago(pf::now() - x.at);
+            if ui
+                .button(format!("Take back the {} tab(s) of \"{}\" sent {ago}", x.tabs, x.session_name))
+                .on_hover_text("Other devices no longer list them (tabs already opened there stay)")
+                .clicked()
+            {
+                self.send(Command::RemoveSentTabs { id: x.id });
+                ui.close();
+            }
+        }
+        if !received.is_empty() {
+            ui.separator();
+        }
+        for x in received {
+            let ago = crate::model::time_ago(pf::now() - x.at);
+            ui.menu_button(format!("From {}: {} tab(s) of \"{}\", {ago}", x.from, x.tabs, x.session_name), |ui| {
+                ui.set_min_width(220.0);
+                let as_they_were = format!("Open as they were ({} loaded, {} unloaded)", x.loaded, x.tabs.saturating_sub(x.loaded));
+                for (label, discarded) in
+                    [(as_they_were.as_str(), None), ("Open unloaded (lazy)", Some(true)), ("Open and load all", Some(false))]
+                {
+                    if ui.button(label).clicked() {
+                        self.send(Command::OpenSentTabs { id: x.id, discarded });
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.button("Remove from this list").on_hover_text("On every device").clicked() {
+                    self.send(Command::RemoveSentTabs { id: x.id });
+                    ui.close();
+                }
+            });
+        }
+    }
+
     /// Set active / Load / Last tab. Laid out right-to-left.
     fn session_actions(&mut self, ui: &mut egui::Ui, state: &AppState, session: &Session, labels: bool) {
         let is_active = session.id == state.active_session;
@@ -797,32 +857,52 @@ impl App {
 
         // The tabs that were open when the session's tabs were last closed (browser quit,
         // window closed): one click brings them back.
-        let (previous, was_loaded) = session.last_closed_entries().fold((0, 0), |(n, l), e| (n + 1, l + e.closed_loaded as usize));
-        if previous > 0 && state.settings.tracking.last_closed {
-            let label = if labels { format!("↺  Restore {previous}") } else { format!("↺ {previous}") };
+        let (previous, was_loaded) = if state.settings.tracking.last_closed {
+            session.last_closed_entries().fold((0, 0), |(n, l), e| (n + 1, l + e.closed_loaded as usize))
+        } else {
+            (0, 0)
+        };
+        let sync = state.settings.sync.enabled;
+        let (mine, received): (Vec<_>, Vec<_>) = state.sent_tabs.iter().filter(|_| sync).partition(|x| x.device == state.sync_device);
+        if previous > 0 || !received.is_empty() || (sync && session.open_count() > 0) {
+            let label = match (labels, previous) {
+                (true, 0) => "↺  Restore".to_string(),
+                (true, n) => format!("↺  Restore {n}"),
+                (false, 0) => "↺".to_string(),
+                (false, n) => format!("↺ {n}"),
+            };
             ui.menu_button(label, |ui| {
-                ui.set_min_width(220.0);
-                if ui
-                    .button(format!("Restore as they were ({was_loaded} loaded, {} unloaded)", previous - was_loaded))
-                    .on_hover_text("Tabs that were loaded when closed load again; hibernated ones come back unloaded")
-                    .clicked()
-                {
-                    self.send(Command::RestoreLastClosed { session: session.id, discarded: None });
-                    ui.close();
+                ui.set_min_width(260.0);
+                if previous > 0 {
+                    if ui
+                        .button(format!("Restore as they were ({was_loaded} loaded, {} unloaded)", previous - was_loaded))
+                        .on_hover_text("Tabs that were loaded when closed load again; hibernated ones come back unloaded")
+                        .clicked()
+                    {
+                        self.send(Command::RestoreLastClosed { session: session.id, discarded: None });
+                        ui.close();
+                    }
+                    if ui.button("Restore unloaded (lazy)").on_hover_text("Tabs come back but only load when clicked").clicked() {
+                        self.send(Command::RestoreLastClosed { session: session.id, discarded: Some(true) });
+                        ui.close();
+                    }
+                    if ui.button("Restore and load all").clicked() {
+                        self.send(Command::RestoreLastClosed { session: session.id, discarded: Some(false) });
+                        ui.close();
+                    }
                 }
-                if ui.button("Restore unloaded (lazy)").on_hover_text("Tabs come back but only load when clicked").clicked() {
-                    self.send(Command::RestoreLastClosed { session: session.id, discarded: Some(true) });
-                    ui.close();
-                }
-                if ui.button("Restore and load all").clicked() {
-                    self.send(Command::RestoreLastClosed { session: session.id, discarded: Some(false) });
-                    ui.close();
+                if sync {
+                    self.sent_tabs_menu(ui, session, previous > 0, &mine, &received);
                 }
             })
             .response
-            .on_hover_text(format!(
-                "Reopen the {previous} tab(s) that were open when this session's tabs were last closed (window closed or browser quit). Tabs you closed yourself are not included."
-            ));
+            .on_hover_text(if previous > 0 {
+                format!(
+                    "Reopen the {previous} tab(s) that were open when this session's tabs were last closed (window closed or browser quit). Tabs you closed yourself are not included."
+                )
+            } else {
+                "Send this session's open tabs to your other devices, or open the ones they sent".into()
+            });
         }
 
         ui.add_enabled_ui(closed > 0, |ui| {

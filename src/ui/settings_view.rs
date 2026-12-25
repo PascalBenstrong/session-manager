@@ -339,6 +339,7 @@ pub fn show(ui: &mut egui::Ui, cx: &ViewCtx, acts: &mut Actions) {
             },
         );
 
+        sync_card(ui, cx, acts, &mut s, &mut changed);
         ai_card(ui, cx, acts, &mut s, &mut changed);
 
         let sessions = cx.state.sessions.len();
@@ -508,6 +509,149 @@ fn draft_line(ui: &mut egui::Ui, id: &str, current: &str, hint: &str, width: f32
     }
     ui.data_mut(|d| d.remove::<String>(key));
     (r.lost_focus() && text != current).then_some(text)
+}
+
+/// Sync with other devices: the hub, the sync code, and how it's going.
+fn sync_card(ui: &mut egui::Ui, cx: &ViewCtx, acts: &mut Actions, s: &mut crate::model::Settings, changed: &mut bool) {
+    use crate::sync;
+    let p = theme::palette(ui);
+    section_card(
+        ui,
+        "Sync",
+        "Keep sessions, tabs, workspaces, rules and saved snapshots the same on your devices, over your local network.",
+        |ui| {
+            let c = &mut s.sync;
+            if setting(
+                ui,
+                &mut c.enabled,
+                "Sync with my other devices",
+                "Everything is encrypted before it leaves this browser. Other devices' tabs arrive as saved tabs: \
+                 none of your open tabs are opened, closed or changed.",
+            ) {
+                *changed = true;
+                if c.device_name.is_empty() {
+                    c.device_name = match cx.caps.browser.as_str() {
+                        "" => "My browser".into(),
+                        b => b.chars().take(1).flat_map(char::to_uppercase).chain(b.chars().skip(1)).collect(),
+                    };
+                }
+            }
+            note(
+                ui,
+                "Run the sync hub (session-manager-hub, see the README) on one computer that is usually on. It prints the address to enter here. \
+                 Then make a sync code on one device and paste it on the others.",
+            );
+            egui::Grid::new("sync-form").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                ui.label("Hub address");
+                ui.horizontal(|ui| {
+                    if let Some(hub) = draft_line(ui, "sync-hub", &c.hub, "192.168.1.20", 220.0) {
+                        c.hub = hub.trim().to_string();
+                        *changed = true;
+                    }
+                    if !c.hub.is_empty()
+                        && let Err(e) = sync::hub_url(&c.hub)
+                    {
+                        ui.label(RichText::new(format!("⚠ {e}")).small().color(p.warn));
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Sync code");
+                ui.horizontal(|ui| {
+                    if c.code.is_empty() {
+                        if let Some(code) = draft_line(ui, "sync-code", "", "paste the code of another device", 300.0) {
+                            c.code = code.trim().to_string();
+                            *changed = true;
+                        }
+                        if ui.button("New code").on_hover_text("For the first device").clicked() {
+                            match sync::new_code(&pf::random_bytes(20)) {
+                                Ok(code) => {
+                                    c.code = code;
+                                    *changed = true;
+                                }
+                                Err(e) => acts.notice(e),
+                            }
+                        }
+                        return;
+                    }
+                    match sync::parse_code(&c.code) {
+                        Ok(_) => {
+                            let end: String = c.code.chars().skip(c.code.chars().count().saturating_sub(4)).collect();
+                            ui.label(RichText::new(format!("••••-{end}")).monospace());
+                            if ui
+                                .button("Copy")
+                                .on_hover_text("Anyone with this code and access to the hub can read your synced data")
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(c.code.clone());
+                                acts.notice("Sync code copied: paste it on your other devices");
+                            }
+                        }
+                        Err(e) => {
+                            ui.label(RichText::new(format!("⚠ {e}")).small().color(p.warn));
+                        }
+                    }
+                    if ui.button("Forget").on_hover_text("Stop using this code here (your tabs stay; so does what's on the hub)").clicked()
+                    {
+                        c.code.clear();
+                        *changed = true;
+                    }
+                });
+                ui.end_row();
+
+                ui.label("This device");
+                if let Some(name) = draft_line(ui, "sync-name", &c.device_name, "Laptop", 220.0) {
+                    c.device_name = name.trim().chars().take(60).collect();
+                    *changed = true;
+                }
+                ui.end_row();
+
+                ui.label("Check every");
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("sync-interval").selected_text(format!("{} min", c.interval_minutes)).width(80.0).show_ui(
+                        ui,
+                        |ui| {
+                            for n in [1, 2, 5, 15, 60] {
+                                *changed |= ui.selectable_value(&mut c.interval_minutes, n, format!("{n} min")).changed();
+                            }
+                        },
+                    );
+                    ui.label(RichText::new("for other devices' changes (yours are sent within half a minute)").small().color(p.muted));
+                });
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+            *changed |= setting(
+                ui,
+                &mut c.snapshots,
+                "Also sync saved snapshots",
+                "The ones you save yourself. Automatic ones stay on each device.",
+            );
+            *changed |= setting(
+                ui,
+                &mut c.settings,
+                "Also sync settings and clean-up rules",
+                "Clean-up rules then clear cookies and site data on every device that has this on. AI providers, recording and \
+                 browser interface settings always stay on each device.",
+            );
+            ui.add_enabled_ui(c.enabled && !*changed, |ui| {
+                if ui.button("⟳ Sync now").clicked() {
+                    acts.send(Command::SyncNow);
+                }
+            });
+            if c.enabled {
+                let st = &cx.state.sync_status;
+                if !st.error.is_empty() {
+                    ui.label(RichText::new(format!("⚠ Not synced: {}", st.error)).color(p.warn));
+                }
+                if st.at > 0.0 {
+                    let devices = if st.devices.is_empty() { String::new() } else { format!(" · devices: {}", st.devices.join(", ")) };
+                    let ago = crate::model::time_ago(pf::now() - st.at);
+                    ui.label(RichText::new(format!("Last synced {ago}{devices}")).small().color(p.muted));
+                }
+            }
+        },
+    );
 }
 
 /// Settings of the AI integrations: providers, summaries and vector search.

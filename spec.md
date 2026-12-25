@@ -2,7 +2,7 @@
 
 Session Manager: a browser extension that keeps tabs in sessions, finds and organizes them, keeps revisions of sessions, and cleans cookies and site data.
 
-Version: 0.16.0. Release notes: [CHANGELOG.md](CHANGELOG.md).
+Version: 0.17.0. Release notes: [CHANGELOG.md](CHANGELOG.md).
 
 ## Platform and architecture
 - Supports Firefox and Chrome (Chromium-based browsers) with Manifest V3.
@@ -13,7 +13,7 @@ Version: 0.16.0. Release notes: [CHANGELOG.md](CHANGELOG.md).
 - The background keeps in memory only the active session's tabs and the open tabs of every session (browser events are about open tabs; open tabs of inactive sessions are still followed). Inactive sessions' saved tabs stay in the database (an index of open tabs lets the background read only those at startup) and are read back only when needed: a page showing that session, a search across sessions, a command on its tabs, rules or duplicates over every tab, automatic snapshots of sessions that changed. They're let go once the command is done. After a browser restart they stay in memory for 30 seconds, while the browser restores tabs. With the database off, every tab stays in memory.
 - Upgrading from 0.14 (state and tabs in `storage.local`) moves everything into the database at the first start, keeping the order of tabs and the revision; the old `storage.local` copy is removed once the database has it. At startup the newest of the two (by revision) is used.
 - Browsers don't give extensions SQL: their own SQLite isn't exposed, WebSQL is gone, and SQLite compiled to wasm needs synchronous OPFS access, which a Chrome extension's service worker can't get.
-- Nothing is sent anywhere, except page text sent for summaries to an AI provider the user adds and turns on (see AI summaries).
+- Nothing is sent anywhere, except page text sent for summaries to an AI provider the user adds and turns on (see AI summaries), and encrypted data sent to the user's own sync hub if they set one up (see Sync between devices).
 
 ## Sessions and tabs
 - Automatically add open tabs to the current (active) session.
@@ -31,6 +31,15 @@ Version: 0.16.0. Release notes: [CHANGELOG.md](CHANGELOG.md).
 - A tab's summary (the text of its loaded page, sent to the provider) is saved in its `description`. On request (selected or matching tabs → ✨ Summarise), or automatically a few seconds after a page loads (optional). Sites can be excluded, and how much page text is sent is limited.
 - Search by meaning (vector search) over tab titles, sites and summaries: the provider's embeddings when it has an embedding model, otherwise vectors computed locally (hashed words, nothing sent). The index is saved per session (in the database) and updated when tabs change. `desc:` searches summaries as text.
 - After searching several sessions, the indexes of the inactive sessions can be freed from memory (automatically, or with a button); they're read again when needed.
+
+## Sync between devices
+- Off by default. Devices share one document, kept by a hub the user runs on the local network (`hub/`: a small HTTP server in Rust, standard library only), because browsers don't let extensions accept connections. It has a record per session, tab, workspace, auto rule, block rule and kept snapshot, and optionally the settings and clean-up rules (`src/sync.rs`).
+- Encrypted end to end: a generated 160-bit sync code (with check characters) gives, through HKDF, the AES-256-GCM key and the name and password of the document's place on the hub. The hub never gets the code or the key.
+- Each device keeps what it last had in common with the document (`storage.local` `sm_sync_base`: a hash per field and a stamp per record). Merging is per field; the same field changed twice: the device merging last wins; lists are joined; an edit wins over a deletion. Deletions leave tombstones for 180 days. Writes to the hub are conditional (ETag), and merged again if another device wrote meanwhile.
+- Browser tabs are never opened, closed or navigated by a sync: other devices' tabs are saved tabs. A tab open here stays in its session whatever other devices do; if they moved its record to another page, it gets a record of its own. The active session, and a session with something new in it, aren't deleted from elsewhere.
+- The tabs Restore brings back aren't synced, but can be sent by hand, per session (its open tabs and its last open tabs, web pages only). Other devices list what was sent in their Restore menu and open it on request, as it was, unloaded or loaded, into the same session (or one with its name, or a new one). It's a copy that later changes don't touch, replaced by the next one sent, removable from any device. Its tabs are kept on the hub, not on the devices, so opening them needs the hub.
+- A device that joins is matched by content (session and workspace names, a session's URLs) instead of making copies. A hub that lost its data, or a write that failed, is filled in again from the devices; a device that lost its data joins again without deleting anything elsewhere.
+- Changes are sent 20 seconds after they're made; others' are looked for on an interval (an unchanged document isn't sent again). Only sessions whose tabs changed since the last sync are read back from the database.
 
 ## Recording, storage and performance switches
 - Every feature that writes to storage or costs time can be turned off, and turning one off never deletes what it saved: recording last used times, open / close / load times, last open tabs, the pop-up and clean-up logs, the database (back to one `storage.local` key), AI summaries (and automatic ones), vector search; and, as before, tab tracking, automatic snapshots, automatic organizing, duplicate prevention, the media limit, stream controls, page guards, workspace rules (per workspace) and clean-up rules (per rule).

@@ -42,10 +42,10 @@ jobs:
           node-version: 24
 
       - name: Formatting
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: Unit tests
-        run: cargo test
+        run: cargo test --workspace
 
       - name: Build
         id: build
@@ -55,6 +55,11 @@ jobs:
         run: |
           node tools/smoke-test.mjs firefox
           node tools/smoke-test.mjs chrome
+
+      - name: Sync between two backgrounds, through the hub
+        run: |
+          cargo build -p session-manager-hub
+          node tools/sync-test.mjs
 
       - name: IndexedDB fake
         run: node tools/idb-node-check.mjs > /dev/null

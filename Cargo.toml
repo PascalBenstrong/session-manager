@@ -1,10 +1,13 @@
 [package]
 name = "session-manager"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 description = "Tab session manager and site-data cleaner browser extension (Rust + egui + WebAssembly)"
 license = "MIT"
 publish = false
+
+[workspace]
+members = ["hub"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]

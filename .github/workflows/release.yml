@@ -43,7 +43,7 @@ jobs:
           node-version: 24
 
       - name: Unit tests
-        run: cargo test
+        run: cargo test --workspace
 
       - name: Build the zips
         run: bash ./build.sh --zip

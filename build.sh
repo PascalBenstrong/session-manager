@@ -40,7 +40,9 @@ echo "==> cargo build ($PROFILE)"
 cargo build --lib --target wasm32-unknown-unknown --profile "$PROFILE"
 target_dir="debug"
 [ "$PROFILE" != "dev" ] && target_dir="$PROFILE"
-wasm="target/wasm32-unknown-unknown/$target_dir/session_manager.wasm"
+# Cargo's output folder may be set elsewhere (CARGO_TARGET_DIR, or a cargo config).
+cargo_target=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' | sed 's/\\\\/\//g')
+wasm="${cargo_target:-target}/wasm32-unknown-unknown/$target_dir/session_manager.wasm"
 
 echo "==> wasm-bindgen"
 rm -rf dist/pkg

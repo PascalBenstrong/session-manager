@@ -203,6 +203,10 @@ extern "C" {
     fn js_storage_remove(keys: JsValue) -> std::result::Result<Promise, JsValue>;
     #[wasm_bindgen(catch, js_namespace = smPlatform, js_name = pageText)]
     fn js_page_text(tab_id: f64, max_chars: f64) -> std::result::Result<Promise, JsValue>;
+    #[wasm_bindgen(catch, js_namespace = smPlatform, js_name = syncRequest)]
+    fn js_sync_request(req: JsValue) -> std::result::Result<Promise, JsValue>;
+    #[wasm_bindgen(js_namespace = smPlatform, js_name = randomBytes)]
+    fn js_random_bytes(n: u32) -> Vec<u8>;
     #[wasm_bindgen(catch, js_namespace = smPlatform, js_name = httpRequest)]
     fn js_http_request(req: JsValue, timeout_ms: f64) -> std::result::Result<Promise, JsValue>;
 }
@@ -768,6 +772,37 @@ pub async fn http_request(req: &crate::ai::HttpRequest, timeout_ms: u32) -> crat
         Ok(r) => r,
         Err(e) => crate::ai::HttpResponse { status: 0, body: e },
     }
+}
+
+/// A request to the sync hub (see `smPlatform.syncRequest`).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRequest<'a> {
+    pub hub: &'a str,
+    /// The secret of the sync code.
+    pub code: &'a str,
+    pub method: &'a str,
+    pub name: &'a str,
+    pub body: Option<&'a str>,
+    /// GET: answer 304 if it's still this version. PUT: only if it is ("" : if there's none).
+    pub etag: Option<&'a str>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct SyncReply {
+    pub status: u16,
+    pub etag: String,
+    pub body: String,
+}
+
+/// Sends a request to the sync hub, encrypting what's sent and decrypting what's received.
+pub async fn sync_request(req: &SyncRequest<'_>) -> Result<SyncReply> {
+    call_as(js_sync_request(to_js(req))).await
+}
+
+pub fn random_bytes(n: usize) -> Vec<u8> {
+    js_random_bytes(n as u32)
 }
 
 // ---- alarms ----
