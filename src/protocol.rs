@@ -109,9 +109,11 @@ pub enum Command {
     },
     /// Reopen the tabs that were open when the session's tabs were last closed (window
     /// closed, browser quit), then start a new generation (see `Session::last_closed`).
+    /// `discarded`: open them all unloaded (`Some(true)`) or loaded (`Some(false)`), or each
+    /// as it was when closed (`None`: see `TabEntry::closed_loaded`).
     RestoreLastClosed {
         session: Id,
-        discarded: bool,
+        discarded: Option<bool>,
     },
     /// Write AI summaries (descriptions) of these entries' pages (open tabs only).
     Summarize {
@@ -288,6 +290,22 @@ pub enum Command {
         id: Id,
     },
     ClearPopupLog,
+    /// Sync with the hub now (see `sync.rs`).
+    SyncNow,
+    /// Send the tabs *Restore* brings back in a session (with its open ones) to the other
+    /// devices, which can then open them (see `sync::SentTabs`).
+    SendRestoreTabs {
+        session: Id,
+    },
+    /// Open tabs another device sent. `discarded` as in `RestoreLastClosed`.
+    OpenSentTabs {
+        id: Id,
+        discarded: Option<bool>,
+    },
+    /// Remove a sent set, on every device (tabs opened from it stay).
+    RemoveSentTabs {
+        id: Id,
+    },
     /// Open the inspector window for a tab (`None`: the active tab of the focused window).
     OpenInspector {
         tab: Option<TabId>,

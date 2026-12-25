@@ -1657,7 +1657,7 @@ dependencies = [
 
 [[package]]
 name = "session-manager"
-version = "0.15.1"
+version = "0.17.0"
 dependencies = [
  "console_error_panic_hook",
  "eframe",
@@ -1672,6 +1672,10 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
 ]
+
+[[package]]
+name = "session-manager-hub"
+version = "0.1.0"
 
 [[package]]
 name = "shlex"

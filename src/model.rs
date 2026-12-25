@@ -55,6 +55,10 @@ pub struct TabEntry {
     /// tab is closed by hand.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub last_closed: String,
+    /// The tab was loaded (not hibernated) when it was last closed with the entry kept, so
+    /// "restore as they were" opens it loaded again (else unloaded).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub closed_loaded: bool,
     /// Summary of the page written by an AI integration (see `ai.rs`).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub description: String,
@@ -334,6 +338,8 @@ pub struct Settings {
     pub tracking: TrackingSettings,
     /// Page summaries by a language model, and vector search.
     pub ai: crate::ai::AiSettings,
+    /// Sync with the user's other devices.
+    pub sync: crate::sync::SyncSettings,
 }
 
 /// Switches for what the extension records and writes to storage. Turning one off stops
@@ -539,6 +545,7 @@ impl Default for Settings {
             guards: GuardSettings::default(),
             tracking: TrackingSettings::default(),
             ai: crate::ai::AiSettings::default(),
+            sync: crate::sync::SyncSettings::default(),
         }
     }
 }
@@ -576,6 +583,12 @@ pub struct AppState {
     /// Goes up every time the state is saved. A page gets the state both in replies and
     /// from storage changes, which can arrive out of order: it keeps the newest one.
     pub revision: u64,
+    /// This device's id in the synced data (see `sync::Base::device`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub sync_device: String,
+    pub sync_status: crate::sync::SyncStatus,
+    /// Tabs to restore that devices sent each other by hand (also the ones sent from here).
+    pub sent_tabs: Vec<crate::sync::SentTabs>,
     /// Windows seen closing (several of their tabs went): their other tabs are kept too.
     /// Not saved.
     #[serde(skip)]
@@ -602,6 +615,9 @@ impl Default for AppState {
             popup_log: Vec::new(),
             no_storage_sites: Vec::new(),
             revision: 0,
+            sync_device: String::new(),
+            sync_status: crate::sync::SyncStatus::default(),
+            sent_tabs: Vec::new(),
             closing_windows: Vec::new(),
         };
         let id = s.alloc_id();

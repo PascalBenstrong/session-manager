@@ -25,6 +25,7 @@ pub mod release_notes;
 pub mod search;
 pub mod state;
 pub mod stream;
+pub mod sync;
 pub mod tab_strip;
 pub mod transfer;
 pub mod url;

@@ -2,6 +2,28 @@
 // uses to talk to the browser (see src/platform.rs). Each browser folder provides a
 // `platform.js` that calls `installPlatform` with its API object and any overrides.
 
+/** First byte of what's kept on the sync hub: format 1 = AES-GCM iv (12 bytes) + encrypted gzip. */
+const SYNC_FORMAT = 1;
+const SYNC_TIMEOUT_MS = 20000;
+let syncKeyCache = null;
+
+/** From the sync code: the encryption key, and the name and password of its place on the hub. */
+async function syncKeys(code) {
+  if (syncKeyCache?.code === code) return syncKeyCache;
+  const text = (s) => new TextEncoder().encode(s);
+  const secret = await crypto.subtle.importKey('raw', text(code), 'HKDF', false, ['deriveKey', 'deriveBits']);
+  const derive = (info) => ({ name: 'HKDF', hash: 'SHA-256', salt: text('session-manager-sync-v1'), info: text(info) });
+  const hex = async (info) =>
+    [...new Uint8Array(await crypto.subtle.deriveBits(derive(info), secret, 256))].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const key = await crypto.subtle.deriveKey(derive('key'), secret, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  syncKeyCache = { code, key, vault: await hex('vault'), token: await hex('token') };
+  return syncKeyCache;
+}
+
+async function throughStream(bytes, stream) {
+  return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer());
+}
+
 /** Normalizes a tabs.Tab into the shape Rust expects (model::BrowserTab). */
 export function tabOut(t) {
   return {
@@ -1444,6 +1466,58 @@ export function installPlatform(api, overrides = {}) {
         clearTimeout(timer);
       }
     },
+
+    // ---- sync hub (see src/sync.rs, hub/) ----
+    /**
+     * A request to the sync hub: { hub, code, method, name, body, etag }. The body is
+     * compressed and encrypted here (AES-GCM, bound to its name), with a key only devices
+     * with the sync code can make; the hub sees neither the code nor the key. Resolves to
+     * { status, etag, body }; throws if the hub can't be reached or its data isn't ours.
+     */
+    async syncRequest(req) {
+      const keys = await syncKeys(req.code);
+      const headers = { Authorization: `Bearer ${keys.token}` };
+      const aad = new TextEncoder().encode(req.name);
+      let body;
+      if (req.method === 'PUT') {
+        headers[req.etag ? 'If-Match' : 'If-None-Match'] = req.etag || '*';
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const plain = await throughStream(new TextEncoder().encode(req.body || ''), new CompressionStream('gzip'));
+        const sealed = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, keys.key, plain);
+        body = new Blob([new Uint8Array([SYNC_FORMAT, ...iv]), sealed]);
+      } else if (req.etag) {
+        headers['If-None-Match'] = req.etag;
+      }
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), SYNC_TIMEOUT_MS);
+      let r, bytes;
+      try {
+        r = await fetch(`${req.hub}/v1/${keys.vault}/${req.name}`, {
+          method: req.method, headers, body, signal: ctl.signal, credentials: 'omit', cache: 'no-store', redirect: 'error',
+        });
+        bytes = new Uint8Array(await r.arrayBuffer());
+      } catch (e) {
+        throw new Error(`the sync hub can't be reached at ${req.hub} (${ctl.signal.aborted ? 'timed out' : (e && e.message) || e})`);
+      } finally {
+        clearTimeout(timer);
+      }
+      const out = { status: r.status, etag: r.headers.get('ETag') || '', body: '' };
+      if (req.method !== 'GET' || r.status !== 200) {
+        if (r.status >= 400) out.body = new TextDecoder().decode(bytes.slice(0, 200));
+        return out;
+      }
+      if (bytes[0] !== SYNC_FORMAT) throw new Error('what answered is not a sync hub, or its data is from a newer version');
+      try {
+        const iv = bytes.slice(1, 13);
+        const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, keys.key, bytes.slice(13));
+        out.body = new TextDecoder().decode(await throughStream(new Uint8Array(plain), new DecompressionStream('gzip')));
+      } catch {
+        throw new Error("the synced data can't be decrypted (damaged, or not written with this sync code)");
+      }
+      return out;
+    },
+
+    randomBytes: (n) => crypto.getRandomValues(new Uint8Array(n)),
 
     // ---- alarms ----
     async getAlarms() {

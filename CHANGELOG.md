@@ -2,6 +2,19 @@
 
 All notable changes to Session Manager. This file is compiled into the extension and shown on its "What's new" page.
 
+## [0.17.0] - 2026-12-25
+
+### New
+- Sync between your devices over your local network, Firefox and Chrome alike: sessions, tabs with their tags and summaries, workspaces, rules and the snapshots you save, and optionally settings and clean-up rules. Other devices' tabs arrive as saved tabs: none of your open tabs are opened, closed or changed. Off by default; set it up in *Settings → Sync*.
+  - One computer that is usually on runs a small program, the sync hub (see *Sync between devices* in the README).
+  - Everything is encrypted in the browser with your sync code before it's sent, and the hub never gets the code. Keep it like a password.
+- *↺ Restore → 📤 Send to my other devices*: send the tabs open in a session, and those Restore would bring back, to your other devices. Nothing is sent until you press it. They show up in the *↺ Restore* menu there, to open as they were, unloaded or loaded.
+
+## [0.16.0] - 2026-11-21
+
+### New
+- *↺ Restore* can bring the tabs back *as they were*: tabs that were loaded when they closed load again, and hibernated ones come back unloaded. The menu shows how many of each. Tabs closed before this version come back unloaded.
+
 ## [0.15.1] - 2026-11-20
 
 ### Changed

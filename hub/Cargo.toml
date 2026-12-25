@@ -1,0 +1,10 @@
+[package]
+name = "session-manager-hub"
+version = "0.1.0"
+edition = "2024"
+description = "Keeps the encrypted data the Session Manager extension syncs between devices on a local network"
+license = "MIT"
+publish = false
+
+# Only the standard library: it runs unattended on a network.
+[dependencies]

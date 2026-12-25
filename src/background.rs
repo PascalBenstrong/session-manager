@@ -22,9 +22,13 @@ use crate::persist::{self, Source};
 use crate::platform::{self as pf, CreateTab};
 use crate::protocol::{CHANGED_KEY, Capabilities, Command, OpenTabs, Response, SNAPSHOTS_KEY, SPLIT_VERSION, STATE_KEY, session_key};
 use crate::state::{RestoreMode, trackable};
+use crate::sync;
 use crate::tab_strip;
 
 const SNAPSHOT_ALARM: &str = "sm-snapshot";
+const SYNC_ALARM: &str = "sm-sync";
+/// Changes are sent to the other devices together, this long after the first one.
+const SYNC_DELAY_MS: u32 = 20_000;
 /// After browser startup, de-duplicate once the browser has stopped restoring tabs for
 /// this long...
 const STARTUP_SETTLE_MS: u32 = 3000;
@@ -91,6 +95,9 @@ thread_local! {
     static SESSIONS_SEEN: RefCell<std::collections::HashSet<Id>> = RefCell::new(Default::default());
     /// The vector indexes read so far, by session (see [`ensure_index`]).
     static VECTORS: RefCell<std::collections::HashMap<Id, VectorIndex>> = RefCell::new(Default::default());
+    /// A sync with the hub is coming ([`schedule_sync`]) / running.
+    static SYNC_PENDING: Cell<bool> = const { Cell::new(false) };
+    static SYNC_RUNNING: Cell<bool> = const { Cell::new(false) };
     /// Entries waiting for an automatic summary, and whether the worker runs.
     static AI_QUEUE: RefCell<std::collections::VecDeque<EntryRef>> = RefCell::new(Default::default());
     static AI_RUNNING: Cell<bool> = const { Cell::new(false) };
@@ -485,7 +492,9 @@ fn needed(cmd: &Command) -> Need {
         | Command::DeleteWorkspace { .. } => Need::All,
         Command::RemoveDuplicates { scope: Scope::All, .. } => Need::All,
         Command::RemoveDuplicates { scope: Scope::Session(id), .. } => Need::Some(vec![*id]),
-        Command::ImportUrls { target: crate::state::ImportTarget::Session(id), .. } => Need::Some(vec![*id]),
+        Command::ImportUrls { target: crate::state::ImportTarget::Session(id), .. } | Command::SendRestoreTabs { session: id } => {
+            Need::Some(vec![*id])
+        }
         _ => Need::Nothing,
     }
 }
@@ -581,7 +590,13 @@ async fn sessions_for_export(sessions: Option<&[Id]>, with_snapshots: bool) -> R
     }))
 }
 
+/// Saves the state, and sends what changed to the other devices soon.
 async fn persist() {
+    persist_state().await;
+    schedule_sync();
+}
+
+async fn persist_state() {
     // What a pending delayed save would write is written now.
     PERSIST_PENDING.with(|p| p.set(false));
     PERSIST_SOON.with(|p| p.set(false));
@@ -828,6 +843,7 @@ async fn handle_event(ev: JsValue) -> Result<JsValue, String> {
                 STARTUP_DEDUPE.with(|d| d.set(Some((0, since))));
                 schedule_startup_dedupe();
             }
+            spawn_local(sync_in_background(SyncWhy::Look));
         }
         Event::TabCreated { tab } => {
             if let Some(opener) = tab.opener_tab_id
@@ -982,6 +998,7 @@ async fn handle_event(ev: JsValue) -> Result<JsValue, String> {
             IN_FLIGHT.with(|n| n.set(n.get().saturating_sub(1)));
             persist().await;
         }
+        Event::Alarm { name } if name == SYNC_ALARM => sync_in_background(SyncWhy::Look).await,
         Event::Alarm { name } => {
             if let Some(id) = name.strip_prefix(ALARM_PREFIX).and_then(|s| s.parse::<Id>().ok())
                 && let Err(e) = run_rule(id, InPages::Skip).await
@@ -1236,7 +1253,7 @@ async fn run_command(cmd: Command) -> Result<Response, String> {
             }
             let (mut opened, mut errors) = (0, Vec::new());
             for (session, ids) in by_session {
-                let (n, e) = open_entries(session, Some(&ids), discarded, false).await?;
+                let (n, e) = open_entries(session, Some(&ids), Some(discarded), false).await?;
                 opened += n;
                 errors.extend(e);
             }
@@ -1259,7 +1276,12 @@ async fn run_command(cmd: Command) -> Result<Response, String> {
                 with_state(|s| s.renew_last_closed(session));
                 persist().await;
             }
-            let mut info = format!("Restored {opened} tab(s) {}", if discarded { "unloaded" } else { "loaded" });
+            let how = match discarded {
+                Some(true) => "unloaded",
+                Some(false) => "loaded",
+                None => "as they were",
+            };
+            let mut info = format!("Restored {opened} tab(s) {how}");
             if !errors.is_empty() {
                 info.push_str(&format!("; {} failed (e.g. {})", errors.len(), errors[0]));
             }
@@ -1357,6 +1379,7 @@ async fn run_command(cmd: Command) -> Result<Response, String> {
             if was_hiding && !settings.browser_ui.hide_inactive {
                 show_workspace_tabs().await;
             }
+            let sync_changed = with_state(|s| s.settings.sync != settings.sync);
             with_state(|s| {
                 if !settings.media.enabled() {
                     s.media.paused.clear();
@@ -1378,6 +1401,10 @@ async fn run_command(cmd: Command) -> Result<Response, String> {
             }
             sync_stream_config().await;
             sync_guards().await;
+            if sync_changed {
+                with_state(|s| s.sync_status.error.clear());
+                spawn_local(sync_in_background(SyncWhy::Look));
+            }
             ok("Settings saved")
         }
         Command::SaveWorkspace { workspace } => {
@@ -1486,6 +1513,25 @@ async fn run_command(cmd: Command) -> Result<Response, String> {
             persist().await;
             ok("")
         }
+        Command::SyncNow => {
+            sync(SyncWhy::Look).await?;
+            ok("Synced")
+        }
+        Command::SendRestoreTabs { session } => send_restore_tabs(session).await,
+        Command::OpenSentTabs { id, discarded } => open_sent_tabs(id, discarded).await,
+        Command::RemoveSentTabs { id } => {
+            let body = with_state(|s| {
+                let i = s.sent_tabs.iter().position(|x| x.id == id)?;
+                Some(s.sent_tabs.remove(i).body)
+            })
+            .ok_or("these tabs were removed already")?;
+            persist_state().await;
+            match sync_when_free().await {
+                Ok(()) => remove_from_hub(&body).await,
+                Err(e) => return ok(format!("Removed here; on the other devices at the next sync ({e})")),
+            }
+            ok("Removed on every device")
+        }
         Command::OpenInspector { tab } => {
             let tab = pf::get_tab(tab).await?;
             if !matches!(crate::url::scheme(&tab.url).as_str(), "http" | "https" | "file") {
@@ -1561,7 +1607,7 @@ async fn run_command(cmd: Command) -> Result<Response, String> {
                 RestoreMode::NewSession => "Snapshot opened as a new session".to_string(),
             };
             if open && !added.is_empty() {
-                let (opened, _) = open_entries(target, Some(&added), true, false).await?;
+                let (opened, _) = open_entries(target, Some(&added), Some(true), false).await?;
                 if opened > 0 {
                     with_state(|s| s.renew_last_closed(target));
                     persist().await;
@@ -1597,7 +1643,7 @@ async fn run_command(cmd: Command) -> Result<Response, String> {
                 info.push_str(&format!(" ({skipped} already in the session)"));
             }
             if open && !added.is_empty() {
-                let (opened, errors) = open_entries(session, Some(&added), true, false).await?;
+                let (opened, errors) = open_entries(session, Some(&added), Some(true), false).await?;
                 info.push_str(&format!("; opened {opened} unloaded"));
                 if !errors.is_empty() {
                     info.push_str(&format!(", {} failed", errors.len()));
@@ -1682,7 +1728,7 @@ async fn run_command(cmd: Command) -> Result<Response, String> {
 async fn load_session(id: Id, discarded: bool, new_window: bool) -> Result<Response, String> {
     // De-duplicate first, so only one copy of each page gets opened.
     let deduped = if with_state(|s| s.settings.dedupe_on_session_load) { remove_duplicates_in(&[id], None).await? } else { 0 };
-    let (opened, errors) = open_entries(id, None, discarded, new_window).await?;
+    let (opened, errors) = open_entries(id, None, Some(discarded), new_window).await?;
     if opened > 0 {
         // A restored session starts a new generation of open tabs.
         with_state(|s| s.renew_last_closed(id));
@@ -1702,15 +1748,17 @@ async fn load_session(id: Id, discarded: bool, new_window: bool) -> Result<Respo
 
 /// Opens the session's closed entries (all, or only `only`). Returns how many were
 /// opened and the errors.
-async fn open_entries(id: Id, only: Option<&[Id]>, discarded: bool, new_window: bool) -> Result<(usize, Vec<String>), String> {
-    let closed: Vec<(Id, String, String, bool)> = with_state(|s| {
+/// Opens a session's closed entries (`only` these, if given). `discarded`: open them all
+/// unloaded or loaded, or (`None`) each as it was when closed (`TabEntry::closed_loaded`).
+async fn open_entries(id: Id, only: Option<&[Id]>, discarded: Option<bool>, new_window: bool) -> Result<(usize, Vec<String>), String> {
+    let closed: Vec<(Id, String, String, bool, bool)> = with_state(|s| {
         let ignore_internal = s.settings.ignore_internal_urls;
         s.session(id).map(|s| {
             s.entries
                 .iter()
                 .filter(|e| only.is_none_or(|ids| ids.contains(&e.id)))
                 .filter(|e| !e.is_open() && trackable(&e.url, ignore_internal))
-                .map(|e| (e.id, e.url.clone(), e.title.clone(), e.pinned))
+                .map(|e| (e.id, e.url.clone(), e.title.clone(), e.pinned, discarded.unwrap_or(!e.closed_loaded)))
                 .collect()
         })
     })
@@ -1723,8 +1771,15 @@ async fn open_entries(id: Id, only: Option<&[Id]>, discarded: bool, new_window: 
     let window = if new_window { Some(pf::create_window().await?) } else { None };
     let mut opened = 0;
     let mut errors = Vec::new();
-    for (entry, url, title, pinned) in &closed {
-        let opts = CreateTab { url, title, active: false, discarded, pinned: *pinned, window_id: window.as_ref().map(|w| w.window_id) };
+    for (entry, url, title, pinned, discarded) in &closed {
+        let opts = CreateTab {
+            url,
+            title,
+            active: false,
+            discarded: *discarded,
+            pinned: *pinned,
+            window_id: window.as_ref().map(|w| w.window_id),
+        };
         match pf::create_tab(&opts).await {
             Ok(tab) => {
                 with_state(|s| s.link_tab(EntryRef { session: id, entry: *entry }, &tab, pf::now()));
@@ -2185,13 +2240,16 @@ async fn sync_alarms() {
         if let Some(m) = s.settings.auto_snapshot_minutes {
             v.push((SNAPSHOT_ALARM.to_string(), m.max(1) as f64));
         }
+        if s.settings.sync.enabled {
+            v.push((SYNC_ALARM.to_string(), s.settings.sync.interval_minutes.max(1) as f64));
+        }
         v
     });
     let existing = match pf::get_alarms().await {
         Ok(a) => a,
         Err(e) => return log(&format!("could not list alarms: {e}")),
     };
-    for a in existing.iter().filter(|a| a.name.starts_with(ALARM_PREFIX) || a.name == SNAPSHOT_ALARM) {
+    for a in existing.iter().filter(|a| a.name.starts_with(ALARM_PREFIX) || a.name == SNAPSHOT_ALARM || a.name == SYNC_ALARM) {
         if !desired.iter().any(|(n, p)| *n == a.name && Some(*p) == a.period_in_minutes) {
             let _ = pf::clear_alarm(&a.name).await;
         }
@@ -2202,6 +2260,328 @@ async fn sync_alarms() {
         {
             log(&format!("could not create alarm {name}: {e}"));
         }
+    }
+}
+
+// ---------------------------------------------------------------- sync between devices
+
+#[derive(Clone, Copy, PartialEq)]
+enum SyncWhy {
+    /// Something was saved: nothing is asked of the hub unless it's something synced.
+    Changed,
+    /// See also what other devices changed.
+    Look,
+}
+
+/// Resets a flag, and lets go of what a sync read back, however it ends.
+struct SyncGuard;
+
+impl SyncGuard {
+    fn new() -> Option<Self> {
+        if SYNC_RUNNING.with(|r| r.replace(true)) {
+            return None;
+        }
+        IN_FLIGHT.with(|n| n.set(n.get() + 1));
+        Some(SyncGuard)
+    }
+}
+
+impl Drop for SyncGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT.with(|n| n.set(n.get().saturating_sub(1)));
+        SYNC_RUNNING.with(|r| r.set(false));
+        evict_inactive();
+    }
+}
+
+/// Sends changes to the other devices soon, once for all those made meanwhile.
+fn schedule_sync() {
+    if !with_state(|s| s.settings.sync.enabled) || SYNC_PENDING.with(|p| p.replace(true)) {
+        return;
+    }
+    spawn_local(async {
+        pf::sleep(SYNC_DELAY_MS).await;
+        SYNC_PENDING.with(|p| p.set(false));
+        if SYNC_RUNNING.with(Cell::get) {
+            return schedule_sync();
+        }
+        sync_in_background(SyncWhy::Changed).await;
+    });
+}
+
+async fn sync_in_background(why: SyncWhy) {
+    if !with_state(|s| s.settings.sync.enabled) || SYNC_RUNNING.with(Cell::get) {
+        return;
+    }
+    // Shown in the settings.
+    if let Err(e) = sync(why).await {
+        log(&format!("sync: {e}"));
+    }
+}
+
+/// Syncs with the hub, and notes how it went.
+async fn sync(why: SyncWhy) -> Result<(), String> {
+    let result = {
+        let _guard = SyncGuard::new().ok_or("already syncing")?;
+        sync_with_hub(why).await
+    };
+    let news = with_state(|s| {
+        let st = &mut s.sync_status;
+        match &result {
+            Ok(false) => false,
+            Ok(true) => {
+                st.at = pf::now();
+                st.error.clear();
+                true
+            }
+            Err(e) => std::mem::replace(&mut st.error, e.clone()) != *e,
+        }
+    });
+    if news {
+        persist_state().await;
+    }
+    result.map(drop)
+}
+
+/// Syncs now, after the sync that's running, if any.
+async fn sync_when_free() -> Result<(), String> {
+    for _ in 0..600 {
+        if !SYNC_RUNNING.with(Cell::get) {
+            return sync(SyncWhy::Look).await;
+        }
+        pf::sleep(100).await;
+    }
+    Err("still syncing".into())
+}
+
+/// The hub's address and the code's secret, if sync is on.
+fn hub_and_code() -> Result<(String, String), String> {
+    let cfg = with_state(|s| s.settings.sync.clone());
+    if !cfg.enabled {
+        return Err("sync is off (Settings → Sync)".into());
+    }
+    Ok((sync::hub_url(&cfg.hub)?, sync::parse_code(&cfg.code)?))
+}
+
+async fn load_sync_base() -> Result<Option<sync::Base>, String> {
+    Ok(pf::storage_get(sync::BASE_KEY).await?.and_then(|j| serde_json::from_str(&j).ok()))
+}
+
+/// Deletes something no record names any more. If that fails, it only takes up room.
+async fn remove_from_hub(name: &str) {
+    let Ok((url, code)) = hub_and_code() else { return };
+    if let Err(e) = (Hub { url: &url, code: &code }).request("DELETE", name, None, None).await {
+        log(&format!("sync: could not remove old tabs from the hub: {e}"));
+    }
+}
+
+async fn send_restore_tabs(session: Id) -> Result<Response, String> {
+    let (url, code) = hub_and_code()?;
+    if with_state(|s| s.sync_device.is_empty()) {
+        // This device never synced: it gets its id first.
+        sync_when_free().await?;
+        ensure_loaded(Some(&[session])).await?;
+    }
+    let tabs = with_state(|s| s.session(session).map(sync::restore_set)).ok_or("no such session")?;
+    if tabs.is_empty() {
+        return Err("there are no tabs to send: none are open in this session, or were when it was last closed".into());
+    }
+    // The tabs first, so other devices never see a set without them.
+    let random: String = pf::random_bytes(16).iter().map(|b| format!("{b:02x}")).collect();
+    let body = sync::snapshot_name(&format!("r{random}"));
+    let json = serde_json::to_string(&tabs).map_err(|e| e.to_string())?;
+    let reply = Hub { url: &url, code: &code }.request("PUT", &body, Some(&json), None).await?;
+    if reply.status != 200 {
+        return Err(hub_error(&reply));
+    }
+    let base = load_sync_base().await?;
+    let n = tabs.len();
+    let old = with_state(|s| {
+        let uid = base.iter().flat_map(|b| &b.known).find(|(_, k)| !k.deleted && k.id == session).map(|(uid, _)| uid.clone());
+        let set = sync::SentTabs {
+            id: 0,
+            device: s.sync_device.clone(),
+            from: s.settings.sync.device_name.clone(),
+            session: uid.unwrap_or_default(),
+            session_name: s.session(session).map(|x| x.name.clone()).unwrap_or_default(),
+            at: pf::now(),
+            tabs: n,
+            loaded: tabs.iter().filter(|t| t.loaded).count(),
+            body,
+        };
+        sync::put_sent(s, set)
+    });
+    persist_state().await;
+    if let Err(e) = sync_when_free().await {
+        return ok(format!("{n} tab(s) will be sent at the next sync ({e})"));
+    }
+    if let Some(old) = old {
+        remove_from_hub(&old).await;
+    }
+    ok(format!("Sent {n} tab(s): open them from ↺ Restore on your other devices"))
+}
+
+async fn open_sent_tabs(id: Id, discarded: Option<bool>) -> Result<Response, String> {
+    let (url, code) = hub_and_code()?;
+    let set = with_state(|s| s.sent_tabs.iter().find(|x| x.id == id).cloned()).ok_or("these tabs were removed")?;
+    let reply = Hub { url: &url, code: &code }.request("GET", &set.body, None, None).await?;
+    let tabs: Vec<sync::SentTab> = match reply.status {
+        200 => serde_json::from_str(&reply.body).map_err(|e| format!("the sent tabs are unreadable: {e}"))?,
+        404 => return Err(format!("these tabs aren't on the hub any more: send them again from {}", set.from)),
+        _ => return Err(hub_error(&reply)),
+    };
+    let base = load_sync_base().await?;
+    let session = with_state(|s| match sync::sent_session(s, base.as_ref(), &set) {
+        Some(id) => id,
+        None => s.create_session(&set.session_name, pf::now()),
+    });
+    ensure_loaded(Some(&[session])).await?;
+    let ids = with_state(|s| sync::prepare_sent(s, session, &tabs, pf::now()))?;
+    if ids.is_empty() {
+        return ok("All these tabs are already open");
+    }
+    // This session's own tabs to restore stay: no new generation, unlike a restore.
+    let (opened, errors) = open_entries(session, Some(&ids), discarded, false).await?;
+    persist().await;
+    let mut info = format!("Opened {opened} tab(s) from {}", set.from);
+    if let Some(e) = errors.first() {
+        info.push_str(&format!("; {} failed (e.g. {e})", errors.len()));
+    }
+    ok(info)
+}
+
+async fn save_sync_base(base: &sync::Base) -> Result<(), String> {
+    let json = serde_json::to_string(base).map_err(|e| e.to_string())?;
+    pf::storage_set(sync::BASE_KEY, &json).await
+}
+
+struct Hub<'a> {
+    url: &'a str,
+    code: &'a str,
+}
+
+impl Hub<'_> {
+    async fn request(&self, method: &str, name: &str, body: Option<&str>, etag: Option<&str>) -> Result<pf::SyncReply, String> {
+        pf::sync_request(&pf::SyncRequest { hub: self.url, code: self.code, method, name, body, etag }).await
+    }
+}
+
+/// One sync (see `sync.rs`). Returns whether the hub was asked.
+async fn sync_with_hub(why: SyncWhy) -> Result<bool, String> {
+    let cfg = with_state(|s| s.settings.sync.clone());
+    let (hub, code) = hub_and_code()?;
+    let ask = Hub { url: &hub, code: &code };
+
+    let saved = load_sync_base().await?;
+    let random_id: String = pf::random_bytes(6).iter().map(|b| format!("{b:02x}")).collect();
+    let mut base = with_state(|s| sync::Base::resume(saved, s, &code, &random_id));
+    // Every change saved: sessions' revisions then tell which ones to compare.
+    if with_state(|s| s.sessions.iter().any(|x| x.entries.has_changes())) || base.device == random_id {
+        persist_state().await;
+    }
+    ensure_loaded(Some(&with_state(|s| sync::sessions_to_load(s, &base, None)))).await?;
+
+    // Another device may write between our read and our write: then it's merged again.
+    for _ in 0..5 {
+        let ours = base.unpushed || with_state(|s| sync::has_local_changes(s, &base));
+        let revisions = base.revs.clone();
+        if !ours {
+            with_state(|s| base.note_revisions(s));
+            if why == SyncWhy::Changed {
+                if base.revs != revisions {
+                    save_sync_base(&base).await?;
+                }
+                return Ok(false);
+            }
+        }
+        let known_etag = (!ours && !base.etag.is_empty()).then_some(base.etag.as_str());
+        let reply = ask.request("GET", sync::DOC_NAME, None, known_etag).await?;
+        let (doc, etag) = match reply.status {
+            304 => {
+                if base.revs != revisions {
+                    save_sync_base(&base).await?;
+                }
+                return Ok(true);
+            }
+            404 if reply.body.contains("nothing here yet") => (sync::Doc::default(), String::new()),
+            200 => (sync::Doc::parse(&reply.body)?, reply.etag),
+            _ => return Err(hub_error(&reply)),
+        };
+        ensure_loaded(Some(&with_state(|s| sync::sessions_to_load(s, &base, Some(&doc))))).await?;
+        let mut bodies = std::collections::HashMap::new();
+        for uid in with_state(|s| sync::snapshots_to_fetch(s, &base, &doc)) {
+            let reply = ask.request("GET", &sync::snapshot_name(&uid), None, None).await?;
+            match reply.status {
+                200 => drop(bodies.insert(uid, reply.body)),
+                404 => log(&format!("sync: the tabs of snapshot {uid} aren't on the hub")),
+                _ => return Err(hub_error(&reply)),
+            }
+        }
+
+        // Turned off or set up otherwise meanwhile: what was read isn't for this state.
+        if with_state(|s| s.settings.sync != cfg) {
+            return Err("the sync settings changed meanwhile".into());
+        }
+        let out = with_state(|s| sync::merge(s, base, doc, bodies, pf::now()));
+        base = out.base;
+        if out.changed {
+            persist_state().await;
+        }
+        if out.rules_changed {
+            sync_alarms().await;
+            sync_guards().await;
+            sync_stream_config().await;
+        }
+        if out.changed {
+            schedule_strip_sync();
+        }
+        // Read again next time if something was left out.
+        base.etag = if out.incomplete { String::new() } else { etag.clone() };
+        base.unpushed = out.push;
+        // Before writing: if that fails, the next sync knows what the hub is missing.
+        save_sync_base(&base).await?;
+        if !out.push {
+            return Ok(true);
+        }
+
+        let sessions: Vec<Id> = out.upload.iter().map(|u| u.1).collect();
+        ensure_snapshots(Some(&sessions)).await?;
+        for (uid, session, snapshot) in &out.upload {
+            let body = with_state(|s| s.session(*session).and_then(|x| x.snapshot(*snapshot)).map(|x| sync::snapshot_body(x, &base)));
+            let Some(body) = body else { continue };
+            // 412: it's there already (they never change).
+            let reply = ask.request("PUT", &sync::snapshot_name(uid), Some(&body), None).await?;
+            if !matches!(reply.status, 200 | 412) {
+                return Err(hub_error(&reply));
+            }
+        }
+        let text = serde_json::to_string(&out.doc).map_err(|e| e.to_string())?;
+        let reply = ask.request("PUT", sync::DOC_NAME, Some(&text), Some(&etag)).await?;
+        match reply.status {
+            200 => {
+                base.unpushed = false;
+                base.etag = if out.incomplete { String::new() } else { reply.etag };
+                save_sync_base(&base).await?;
+                for uid in &out.remove {
+                    if let Err(e) = ask.request("DELETE", &sync::snapshot_name(uid), None, None).await {
+                        log(&format!("sync: could not remove a deleted snapshot from the hub: {e}"));
+                    }
+                }
+                return Ok(true);
+            }
+            412 => continue,
+            _ => return Err(hub_error(&reply)),
+        }
+    }
+    Err("other devices keep changing the synced data; it will be tried again".into())
+}
+
+fn hub_error(reply: &pf::SyncReply) -> String {
+    match reply.status {
+        404 | 405 => "what answers at the hub's address isn't a sync hub".into(),
+        413 => "there's too much data for the sync hub".into(),
+        status if reply.body.is_empty() => format!("the sync hub answered with error {status}"),
+        status => format!("the sync hub answered: {} ({status})", reply.body),
     }
 }
 
